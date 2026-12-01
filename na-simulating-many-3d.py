@@ -30,8 +30,11 @@ def return_hamiltonian(Fl, Delta, species='23Na'):
     )
 
 
-def return_lasers(delta, s):
-    """Make a sigma+/sigma- pair along each axis; s is per beam."""
+def return_lasers(delta, s, *, y_beam_angle_deg=90.):
+    """Make three sigma+/sigma- pairs with s per beam.
+
+    The nominal y pair makes y_beam_angle_deg with +x in the xy plane.
+    """
     beams = []
     basis = np.eye(3)
     for jj, axis in enumerate(basis):
@@ -40,6 +43,10 @@ def return_lasers(delta, s):
         # for z they reproduce the original [0, 0, 1] and [1, 0, 0] vectors.
         u = basis[(jj + 1) % 3]
         v = basis[(jj + 2) % 3]
+        if jj == 1 and y_beam_angle_deg != 90.:
+            angle = np.deg2rad(y_beam_angle_deg)
+            axis = np.array([np.cos(angle), np.sin(angle), 0.])
+            v = np.cross(axis, u)
         sigma_plus = (-u + 1j * v) / np.sqrt(2)
         sigma_minus = (u + 1j * v) / np.sqrt(2)
         for direction, polarization in ((1, sigma_plus), (-1, sigma_minus)):
@@ -55,9 +62,9 @@ def return_lasers(delta, s):
 
 def generate_random_solution(task):
     """Run one independent atom with its own recoil random generator."""
-    seed, tmax, samples, det, s, species, initial_velocity = task
+    seed, tmax, samples, det, s, species, initial_velocity, y_beam_angle_deg = task
     obe = pylcp.obe(
-        return_lasers(0., s),
+        return_lasers(0., s, y_beam_angle_deg=y_beam_angle_deg),
         pylcp.constantMagneticField(np.zeros(3)),
         return_hamiltonian(2, det, species),
         include_mag_forces=False,
@@ -82,7 +89,7 @@ def generate_random_solution(task):
 
 def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
                   workers=4, seed=None, progress_bar=True, *, species='23Na',
-                  initial_temperature_K=0.):
+                  initial_temperature_K=0., y_beam_angle_deg=90.):
     """Simulate independent atoms with thermal velocities and recoil."""
     if Natoms < 1 or workers < 1:
         raise ValueError('Natoms and workers must be positive integers.')
@@ -98,7 +105,7 @@ def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
         for index, atom_seed in enumerate(seeds):
             thermal_rng = np.random.default_rng(atom_seed.spawn(1)[0])
             velocities[index] = thermal_rng.normal(scale=sigma, size=3)
-    tasks = [(atom_seed, tmax, samples, det, s, species, velocity)
+    tasks = [(atom_seed, tmax, samples, det, s, species, velocity, y_beam_angle_deg)
              for atom_seed, velocity in zip(seeds, velocities)]
     sols = []
     progress = progressBar() if progress_bar else None

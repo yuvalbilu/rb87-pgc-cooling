@@ -172,7 +172,7 @@ def run_sweep(args, settings):
                   flush=True)
             options = dict(
                 Natoms=args.atoms, workers=args.workers, detuning_nm=detuning_nm,
-                intensity_w_m2=intensity_w_m2,
+                intensity_w_m2=intensity_w_m2, y_beam_angle_deg=args.y_beam_angle,
             )
             print('  Simulating the gas from 0 K', flush=True)
             cold_times_ms, cold_mk = temperature_trace(RB87_MANY.simulate_many(
@@ -242,8 +242,7 @@ def main():
     parser.add_argument('--plot-only', action='store_true',
                         help='Refit saved hot-run data and refresh the CSV fit columns and figure.')
     parser.add_argument('--no-show', action='store_true')
-    parser.add_argument('--output-dir', type=Path, default=ROOT / 'rb87-temperature-sweep-3d-results')
-    args = parser.parse_args()
+    args = RB87_MANY.parse_ensemble_args(parser, __file__)
     if args.atoms < 2:
         parser.error('Use at least 2 atoms.')
     if args.plot_only:
@@ -272,6 +271,7 @@ def main():
 
     args.output_dir.mkdir(parents=True, exist_ok=True)
     run_sweep(args, settings)
+    RB87_MANY.save_run_parameters(args)
     print(f'Saved sweep results to {args.output_dir}')
 
 

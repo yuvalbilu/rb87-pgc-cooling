@@ -91,17 +91,17 @@ def main():
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--seed', type=int)
     parser.add_argument('--no-show', action='store_true')
-    parser.add_argument('--output-dir', type=Path,
-                        default=ROOT / 'rb87-simulating-many-3d-thermal-results')
-    args = parser.parse_args()
+    args = RB87_MANY.parse_ensemble_args(parser, __file__)
 
     print(f'Initial gas temperature set to {args.temperature_mk:g} mK')
     sols = simulate_many(
         temperature_mK=args.temperature_mk, Natoms=args.atoms, tmax=args.tmax,
         samples=args.samples, workers=args.workers, seed=args.seed,
-        detuning_nm=args.detuning_nm, intensity_w_m2=args.intensity_w_m2)
+        detuning_nm=args.detuning_nm, intensity_w_m2=args.intensity_w_m2,
+        y_beam_angle_deg=args.y_beam_angle)
     args.output_dir.mkdir(parents=True, exist_ok=True)
     plot_results(sols, output_dir=args.output_dir)
+    RB87_MANY.save_run_parameters(args)
     print(f'Saved rubidium-87 ensemble SVG figures to {args.output_dir}')
     if not args.no_show:
         plt.show()
