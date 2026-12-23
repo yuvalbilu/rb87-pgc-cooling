@@ -89,7 +89,7 @@ def generate_random_solution(task):
 
 def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
                   workers=4, seed=None, progress_bar=True, *, species='23Na',
-                  initial_temperature_K=0., y_beam_angle_deg=90.):
+                  initial_temperature_K=0., y_beam_angle_deg=90., trajectory_solver=None):
     """Simulate independent atoms with thermal velocities and recoil."""
     if Natoms < 1 or workers < 1:
         raise ValueError('Natoms and workers must be positive integers.')
@@ -109,6 +109,8 @@ def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
              for atom_seed, velocity in zip(seeds, velocities)]
     sols = []
     progress = progressBar() if progress_bar else None
+    if trajectory_solver is None:
+        trajectory_solver = generate_random_solution
 
     def collect(results):
         for jj, sol in enumerate(results, start=1):
@@ -117,15 +119,16 @@ def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
                 progress.update(jj / Natoms)
 
     if workers == 1:
-        collect(map(generate_random_solution, tasks))
+        collect(map(trajectory_solver, tasks))
     else:
         # Keep one pool alive for the entire ensemble, including partial batches.
         pool = pathos.pools.ProcessPool(nodes=min(workers, Natoms))
         try:
-            collect(pool.imap(generate_random_solution, tasks))
+            collect(pool.imap(trajectory_solver, tasks))
+        except BaseException:
+            pool.terminate()
+            raise
         finally:
-            pool.close()
-            pool.join()
             pool.clear()
     return sols
 

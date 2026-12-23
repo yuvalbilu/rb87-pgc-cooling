@@ -9,6 +9,7 @@ os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 import matplotlib.pyplot as plt
 import numpy as np
+from matplotlib.ticker import FuncFormatter, LogLocator
 from scipy.constants import k
 
 from molasses_units import RB87, add_rb87_laser_arguments, d2_parameters
@@ -78,6 +79,66 @@ def plot_results(sols, *, output_dir=None):
     if output_dir is not None:
         fig.savefig(output_dir / 'velocity-histograms.svg')
     RB87_MANY.BASE.plot_trajectories(sols, output_dir=output_dir)
+    if len(sols) > 1:
+        plot_temperature_vs_time(times, velocities, mass, gamma, output_dir=output_dir)
+
+
+def fit_exponential_cooling(times_ms, temperatures):
+    """Return the amplitude and time constant from a log-space fit to four points."""
+    first_temperatures = temperatures[:4]
+    if first_temperatures.size < 4 or np.any(first_temperatures <= 0):
+        return None
+    log_temperatures = np.log(first_temperatures)
+    slope, intercept = np.polyfit(times_ms[:4], log_temperatures, 1)
+    if slope >= 0 or np.ptp(log_temperatures) == 0:
+        return None
+    return np.exp(intercept), -1 / slope
+
+
+def plot_temperature_vs_time(times, velocities, mass, gamma, *, output_dir=None):
+    """Plot mean kinetic temperature in tenths of the run."""
+    edges = np.linspace(times[0], times[-1], 11)
+    edges_ms = edges / gamma * 1e3
+    midpoints_ms = (edges_ms[:-1] + edges_ms[1:]) / 2
+    windows = np.split(velocities, np.searchsorted(times, edges[1:-1]), axis=2)
+    temperature_scale = mass / k * 1e3
+    point_times_ms, temperatures, errors = [], [], []
+    for midpoint_ms, window in zip(midpoints_ms, windows):
+        if window.shape[2] == 0:
+            continue
+        temperatures.append(np.var(window, axis=0, ddof=1).mean() * temperature_scale)
+        relative_velocities = window - window.mean(axis=0)
+        squared_speeds = np.sum(relative_velocities**2, axis=1)
+        errors.append(squared_speeds.std(ddof=1) / squared_speeds.size * temperature_scale / 3)
+        point_times_ms.append(midpoint_ms)
+    point_times_ms = np.asarray(point_times_ms)
+    temperatures = np.asarray(temperatures)
+    errors = np.asarray(errors)
+
+    fig, ax = plt.subplots(figsize=(8, 4.6), layout='constrained')
+    ax.errorbar(point_times_ms, temperatures, yerr=errors, fmt='o', linestyle='none',
+                color='#1e5680', ecolor='#3e6888', capsize=4.5, zorder=3)
+    fit = fit_exponential_cooling(point_times_ms, temperatures)
+    if fit is not None:
+        amplitude, tau_ms = fit
+        fit_times_ms = np.linspace(edges_ms[0], edges_ms[-1], 400)
+        ax.plot(fit_times_ms, amplitude * np.exp(-fit_times_ms / tau_ms),
+                color='#b35329', label='Exponential fit (first 4 points)')
+        ax.legend(loc='upper right', frameon=False)
+
+    if np.all(temperatures > errors):
+        ax.set_yscale('log')
+        ax.yaxis.set_major_locator(LogLocator(base=10, subs=(1, 3)))
+        ax.yaxis.set_major_formatter(FuncFormatter(lambda value, _: f'{value:g}'))
+    ax.set(xlim=(edges_ms[0], edges_ms[-1]), xlabel='Time (ms)',
+           ylabel='Mean kinetic temperature (mK)')
+    ax.set_title('Rubidium-87 cooling over time', loc='left', pad=12)
+    ax.grid(axis='both', which='major', color='#dce2e8', linewidth=0.8)
+    ax.set_axisbelow(True)
+    ax.spines[['right', 'top']].set_visible(False)
+    if output_dir is not None:
+        fig.savefig(output_dir / 'temperature-vs-time.svg')
+    return fig
 
 
 def main():

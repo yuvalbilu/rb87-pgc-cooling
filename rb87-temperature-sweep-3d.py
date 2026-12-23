@@ -10,6 +10,7 @@ from pathlib import Path
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 import matplotlib.pyplot as plt
+from matplotlib.ticker import LogLocator, NullFormatter, StrMethodFormatter
 import numpy as np
 from scipy.constants import k
 from scipy.optimize import curve_fit
@@ -27,6 +28,13 @@ SPEC.loader.exec_module(RB87_MANY)
 DEFAULT_INTENSITIES_W_M2 = (20, 40, 60, 80, 100)
 COLD_TMAX = 1e4
 FIT_SUMMARY_FIELDS = ('cooling_time_ms', 'fit_r_squared', 'fit_status', 'hot_fit_asymptote_mk')
+DETUNING_FIELD = 'detuning_nm'
+INTENSITY_FIELD = 'intensity_w_m2_per_beam'
+SUMMARY_FIELDS = (
+    DETUNING_FIELD, INTENSITY_FIELD, 'duration_ms', 'equilibrium_window_start_ms',
+    'equilibrium_temperature_mk', *FIT_SUMMARY_FIELDS[:3], 'cold_duration_ms',
+    FIT_SUMMARY_FIELDS[-1],
+)
 
 
 def temperature_trace(sols):
@@ -40,26 +48,33 @@ def temperature_trace(sols):
 
 
 def fit_cooling(times_ms, hot_mk):
-    """Fit the amplitude and cooling time with the asymptote fixed at zero."""
+    """Fit the zero-asymptote decay before the first sample below half the start."""
     def model(t, amplitude_mk, tau_ms):
         return amplitude_mk * np.exp(-t / tau_ms)
 
-    total_variation = np.sum((hot_mk - hot_mk.mean())**2)
+    below_half = np.flatnonzero(hot_mk < hot_mk[0] / 2)
+    fit_stop = below_half[0] if below_half.size else hot_mk.size
+    if fit_stop < 3:
+        return None, None, None, 'fewer than 3 samples before half temperature'
+
+    fit_times_ms = times_ms[:fit_stop]
+    fit_hot_mk = hot_mk[:fit_stop]
+    total_variation = np.sum((fit_hot_mk - fit_hot_mk.mean())**2)
     if total_variation == 0:
         return None, None, None, 'no resolved cooling'
 
-    amplitude_guess = max(hot_mk[0], np.ptp(hot_mk) / 2)
+    amplitude_guess = max(fit_hot_mk[0], np.ptp(fit_hot_mk) / 2)
     try:
         parameters, _ = curve_fit(
-            model, times_ms, hot_mk, p0=(amplitude_guess, times_ms[-1] / 4),
+            model, fit_times_ms, fit_hot_mk, p0=(amplitude_guess, fit_times_ms[-1] / 4),
             bounds=(0, np.inf),
             gtol=1e-12,
         )
     except RuntimeError:
         return None, None, None, 'fit did not converge'
 
-    fitted_mk = model(times_ms, *parameters)
-    r_squared = 1 - np.sum((hot_mk - fitted_mk)**2) / total_variation
+    fitted_mk = model(fit_times_ms, *parameters)
+    r_squared = 1 - np.sum((fit_hot_mk - fitted_mk)**2) / total_variation
     _, tau_ms = parameters
     if r_squared <= 0:
         return None, None, None, 'no resolved cooling'
@@ -100,15 +115,108 @@ def plot_hot_trace(ax, setting, times_ms, hot_mk, fitted_mk, tau_ms):
     ax.grid(color='0.88', linewidth=0.7)
     ax.plot(times_ms, hot_mk, label='7 mK start')
     if fitted_mk is not None:
-        ax.plot(times_ms, fitted_mk, '--', label=rf'Fit $\tau$ = {tau_ms:.3g} ms')
+        ax.plot(times_ms[:len(fitted_mk)], fitted_mk, '--',
+                label=rf'Fit $\tau$ = {tau_ms:.3g} ms')
     ax.legend(fontsize='small')
 
 
-def save_temperature_figure(fig, args):
+def save_sweep_summary_plot(rows, output_dir, x_field, title_detail, filename):
+    rows = sorted(rows, key=lambda row: float(row[x_field]))
+    x_values = np.array([float(row[x_field]) for row in rows])
+    if x_field == DETUNING_FIELD:
+        x_values *= 1e3
+        x_label = 'Wavelength detuning Δλ (pm)'
+    else:
+        x_label = 'Intensity per beam (W/m²)'
+    temperatures_uk = np.array([float(row['equilibrium_temperature_mk']) * 1e3 for row in rows])
+    cooling_times_ms = np.array([float(row['cooling_time_ms'] or 'nan') for row in rows])
+
+    temperature_color = '#17688c'
+    time_color = '#a84d16'
+    fig, temperature_axis = plt.subplots(figsize=(7.6, 4.8), layout='constrained')
+    temperature_line, = temperature_axis.plot(
+        x_values, temperatures_uk, 'o' if x_field == INTENSITY_FIELD else 'o-',
+        color=temperature_color, linewidth=1.8,
+        label='Cold-run equilibrium temperature',
+    )
+    legend_handles = [temperature_line]
+    if x_field == INTENSITY_FIELD:
+        measured = np.isfinite(temperatures_uk)
+        fit_intensities = x_values[measured]
+        if np.unique(fit_intensities).size >= 2:
+            slope, intercept = np.polyfit(fit_intensities, temperatures_uk[measured], 1)
+            fit_range = fit_intensities[[0, -1]]
+            fit_line, = temperature_axis.plot(
+                fit_range, slope * fit_range + intercept, '--', color=temperature_color,
+                linewidth=1.5, label=rf'Linear fit $T = {slope:.3g} I {intercept:+.3g}$',
+            )
+            legend_handles.append(fit_line)
+    temperature_axis.set_title(f'Rb-87 equilibrium temperature and cooling time\n{title_detail}')
+    temperature_axis.set_xlabel(x_label)
+    temperature_axis.set_xticks(np.unique(x_values))
+    temperature_axis.xaxis.set_major_formatter(StrMethodFormatter('{x:g}'))
+    temperature_axis.set_ylabel('Equilibrium temperature (µK)', color=temperature_color)
+    temperature_axis.tick_params(axis='y', colors=temperature_color)
+    temperature_axis.set_ylim(bottom=0)
+    temperature_axis.set_axisbelow(True)
+    temperature_axis.grid(color='0.88', linewidth=0.7)
+
+    valid_times = np.isfinite(cooling_times_ms) & (cooling_times_ms > 0)
+    if valid_times.any():
+        time_axis = temperature_axis.twinx()
+        time_line, = time_axis.plot(
+            x_values, np.where(valid_times, cooling_times_ms, np.nan), 's--',
+            color=time_color, linewidth=1.8, label='Hot-run cooling time',
+        )
+        time_axis.set_yscale('log')
+        time_axis.yaxis.set_major_locator(LogLocator(subs=(1, 2, 5)))
+        time_axis.yaxis.set_major_formatter(StrMethodFormatter('{x:g}'))
+        time_axis.yaxis.set_minor_formatter(NullFormatter())
+        time_axis.set_ylabel('Cooling time τ (ms, log scale)', color=time_color)
+        time_axis.tick_params(axis='y', colors=time_color)
+        time_axis.legend(handles=[*legend_handles, time_line], loc='center right', fontsize=9)
+    else:
+        temperature_axis.legend(handles=legend_handles, loc='best', fontsize=9)
+
+    with plt.rc_context({'svg.fonttype': 'none'}):
+        fig.savefig(output_dir / f'{filename}.svg')
+    return fig
+
+
+def save_sweep_summary_plots(rows, output_dir):
+    intensities = {float(row[INTENSITY_FIELD]) for row in rows}
+    detunings = {}
+    for row in rows:
+        detunings.setdefault(float(row[DETUNING_FIELD]), []).append(row)
+
+    if len(intensities) == 1 and len(detunings) > 1:
+        intensity, = intensities
+        return [save_sweep_summary_plot(
+            rows, output_dir, DETUNING_FIELD, f'{intensity:g} W/m² per beam',
+            'cold-temperature-vs-detuning',
+        )]
+    if len(intensities) < 2:
+        return []
+
+    figures = []
+    for detuning, group in sorted(detunings.items()):
+        filename = 'cold-temperature-vs-intensity'
+        if len(detunings) > 1:
+            filename += f'-{detuning!r}-nm'
+        figures.append(save_sweep_summary_plot(
+            group, output_dir, INTENSITY_FIELD, f'Δλ = {detuning:+.6g} nm', filename,
+        ))
+    return figures
+
+
+def save_temperature_figures(fig, summary, args):
     fig.savefig(args.output_dir / 'temperature-vs-time.svg')
+    summary_figures = save_sweep_summary_plots(summary, args.output_dir)
     if not args.no_show:
         plt.show()
     plt.close(fig)
+    for summary_figure in summary_figures:
+        plt.close(summary_figure)
 
 
 def redraw_saved_temperatures(args):
@@ -135,7 +243,7 @@ def redraw_saved_temperatures(args):
         raise ValueError('The saved temperature traces and summary do not match.')
 
     fig, axes = make_temperature_figure(len(hot_runs))
-    setting_fields = ('detuning_nm', 'intensity_w_m2_per_beam')
+    setting_fields = (DETUNING_FIELD, INTENSITY_FIELD)
     for ax, rows, summary in zip(axes, hot_runs, summary_rows):
         setting = tuple(float(rows[0][field]) for field in setting_fields)
         if setting != tuple(float(summary[field]) for field in setting_fields):
@@ -145,15 +253,15 @@ def redraw_saved_temperatures(args):
         tau_ms, fitted_mk, r_squared, status = fit_cooling(times_ms, hot_mk)
         fit_values = (tau_ms, r_squared, status, 0.0)
         summary.update(zip(FIT_SUMMARY_FIELDS, fit_values))
-        fit_samples = fitted_mk if fitted_mk is not None else [None] * len(rows)
-        for row, fitted in zip(rows, fit_samples):
+        fit_samples = fitted_mk if fitted_mk is not None else ()
+        for row, fitted in zip_longest(rows, fit_samples):
             row['hot_fit_mk'] = fitted
         plot_hot_trace(ax, setting, times_ms, hot_mk, fitted_mk, tau_ms)
 
     write_csv(traces_path, trace_fields, ([row[field] for field in trace_fields] for row in trace_rows))
     write_csv(summary_path, summary_fields,
               ([row[field] for field in summary_fields] for row in summary_rows))
-    save_temperature_figure(fig, args)
+    save_temperature_figures(fig, summary_rows, args)
 
 
 def run_sweep(args, settings):
@@ -206,15 +314,8 @@ def run_sweep(args, settings):
             else:
                 print(f'  Cooling time unavailable ({status})', flush=True)
 
-    write_csv(
-        args.output_dir / 'summary.csv',
-        ['detuning_nm', 'intensity_w_m2_per_beam', 'duration_ms',
-         'equilibrium_window_start_ms', 'equilibrium_temperature_mk',
-         'cooling_time_ms', 'fit_r_squared', 'fit_status', 'cold_duration_ms',
-         'hot_fit_asymptote_mk'],
-        summary,
-    )
-    save_temperature_figure(fig, args)
+    write_csv(args.output_dir / 'summary.csv', SUMMARY_FIELDS, summary)
+    save_temperature_figures(fig, [dict(zip(SUMMARY_FIELDS, row)) for row in summary], args)
 
 
 def main():
@@ -240,7 +341,7 @@ def main():
     parser.add_argument('--workers', type=int, default=4)
     parser.add_argument('--seed', type=int)
     parser.add_argument('--plot-only', action='store_true',
-                        help='Refit saved hot-run data and refresh the CSV fit columns and figure.')
+                        help='Refit saved hot-run data and refresh the CSV fit columns and figures.')
     parser.add_argument('--no-show', action='store_true')
     args = RB87_MANY.parse_ensemble_args(parser, __file__)
     if args.atoms < 2:
@@ -250,7 +351,7 @@ def main():
             redraw_saved_temperatures(args)
         except (OSError, ValueError) as exc:
             parser.error(str(exc))
-        print(f'Redrew {args.output_dir / "temperature-vs-time.svg"}')
+        print(f'Redrew sweep figures in {args.output_dir}')
         return
     if args.workers < 1:
         parser.error('Use at least 1 worker.')
