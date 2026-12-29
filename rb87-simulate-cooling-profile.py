@@ -12,6 +12,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 
 from molasses_units import RB87, RB87_DEFAULT_DETUNING_NM, d2_parameters, rb87_laser_settings
+from molasses_mot import mot_options, save_figure
 from rb87_accelerated_solver import _load_project_module, solve_trajectory
 
 
@@ -73,7 +74,7 @@ def save_results(output_dir, profile_times_ms, intensities, times_ms, temperatur
         axis.grid(color='0.88', linewidth=0.7)
         axis.set_axisbelow(True)
     with plt.rc_context({'svg.fonttype': 'none'}):
-        fig.savefig(output_dir / 'temperature-vs-time.svg')
+        save_figure(fig, output_dir / 'temperature-vs-time.svg')
     return fig
 
 
@@ -113,7 +114,7 @@ def main():
     solutions = RB87_MANY.BASE.simulate_many(
         Natoms=args.atoms, tmax=profile_times[-1], samples=args.samples, workers=args.workers,
         seed=args.seed, species=RB87, det=detuning, initial_temperature_K=args.temperature_mk * 1e-3,
-        y_beam_angle_deg=args.y_beam_angle, trajectory_solver=trajectory_solver,
+        y_beam_angle_deg=args.y_beam_angle, trajectory_solver=trajectory_solver, **mot_options(args),
     )
     times_ms, temperatures_mk = SWEEP.temperature_trace(solutions)
     args.output_dir.mkdir(parents=True, exist_ok=True)

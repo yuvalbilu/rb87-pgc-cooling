@@ -1,6 +1,5 @@
-"""Analytic convergence and output checks; run with python -m unittest test_na_force_profile_3d."""
+"""Analytic convergence and output checks; run with python -m unittest test_molasses_force_profile."""
 
-import importlib.util
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -13,10 +12,8 @@ import matplotlib
 matplotlib.use('Agg')
 import matplotlib.pyplot as plt
 
-ROOT = Path(__file__).resolve().parent
-spec = importlib.util.spec_from_file_location('force3d', ROOT / 'na-force-profile-3d.py')
-m = importlib.util.module_from_spec(spec)
-spec.loader.exec_module(m)
+import molasses_force_profile as m
+
 
 class KnownForceOBE:
     def __init__(self, force):

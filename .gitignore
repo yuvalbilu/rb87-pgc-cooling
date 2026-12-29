@@ -6,3 +6,8 @@ __pycache__/
 
 # Generated simulation outputs
 /*-results/
+/rb87-cold-60/
+/rb87-hot-*/
+/rb87-sweep-*/
+/cooling-profile.*
+*.npz

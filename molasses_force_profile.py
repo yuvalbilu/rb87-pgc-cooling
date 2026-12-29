@@ -1,4 +1,4 @@
-"""3D sodium molasses force versus speed, averaged over positive-octant directions.
+"""3D optical molasses force versus speed, averaged over positive-octant directions.
 
 Uses the same explicit sigma+/sigma- beam pairs as the 3D motion simulations.
 Negative F_parallel is cooling. The shaded band is angular variation, not an
@@ -15,7 +15,6 @@ import numpy as np
 import matplotlib.pyplot as plt
 import pylcp
 import pathos
-from pathlib import Path
 from pylcp.common import progressBar
 from functools import lru_cache
 from scipy.integrate import solve_ivp
@@ -24,7 +23,10 @@ from fractions import Fraction
 from math import isqrt, lcm
 from time import monotonic
 from ast import literal_eval
-from molasses_units import d2_parameters, normalized_mass
+from molasses_units import RB87, d2_parameters, normalized_mass
+from molasses_mot import (ZERO_GRADIENTS, force_profile_position,
+                          lande_factors, laser_collection, magnetic_field, mot_helicities,
+                          normalized_beam_waist, validate_gradients)
 
 try:
     from numba import njit
@@ -73,15 +75,18 @@ class CompiledMolassesOBE(pylcp.obe):
     Set accelerate=False to compare with the original pylcp implementation.
     """
 
-    def __init__(self, laser_beams, magnetic_field, hamiltonian):
+    def __init__(self, laser_beams, magnetic_field, hamiltonian, *, local_mot=False):
         super().__init__(laser_beams, magnetic_field, hamiltonian,
-                         include_mag_forces=False, transform_into_re_im=True)
+                         include_mag_forces=local_mot, transform_into_re_im=True)
         key, = self.laserBeams.keys()
         beams = self.laserBeams[key].beam_vector
         origin = np.zeros(3)
         self._wavevectors = np.array([beam.kvec(origin, 0.) for beam in beams])
         self._amplitudes = np.array([beam.electric_field(origin, 0.) for beam in beams])
         matrices = [self.ev_mat['decay'] + self.ev_mat['H0']]
+        if local_mot:
+            for field, operator in zip(magnetic_field.local_field, self.ev_mat['B']):
+                matrices[0] = matrices[0] - field * operator
         for ii, q in enumerate((-1, 0, 1)):
             sign = -(-1.)**q
             matrices.extend((sign*self.ev_mat['reE'][key][ii],
@@ -94,9 +99,10 @@ class CompiledMolassesOBE(pylcp.obe):
                             operators.data, operators.indices, operators.indptr)
 
 
-def return_hamiltonian(Fl, Delta, species='23Na'):
-    Hg, Bgq = pylcp.hamiltonians.singleF(F=Fl, gF=0, muB=1)
-    He, Beq = pylcp.hamiltonians.singleF(F=Fl + 1, gF=1 / (Fl + 1), muB=1)
+def return_hamiltonian(Fl, Delta, species=RB87, *, mot_enabled=False):
+    ground_g, excited_g = lande_factors(Fl, species, mot_enabled)
+    Hg, Bgq = pylcp.hamiltonians.singleF(F=Fl, gF=ground_g, muB=1)
+    He, Beq = pylcp.hamiltonians.singleF(F=Fl + 1, gF=excited_g, muB=1)
     dijq = pylcp.hamiltonians.dqij_two_bare_hyperfine(Fl, Fl + 1)
     return pylcp.hamiltonian(
         Hg, -Delta * np.eye(He.shape[0]) + He, Bgq, Beq, dijq,
@@ -104,7 +110,8 @@ def return_hamiltonian(Fl, Delta, species='23Na'):
     )
 
 
-def return_lasers(delta, s):
+def return_lasers(delta, s, *, gradients=ZERO_GRADIENTS, beam_waist_mm=None,
+                  species=RB87, local_position=None):
     """Make a sigma+/sigma- pair along each axis; s is per beam."""
     beams = []
     basis = np.eye(3)
@@ -116,6 +123,8 @@ def return_lasers(delta, s):
         v = basis[(jj + 2) % 3]
         sigma_plus = (-u + 1j * v) / np.sqrt(2)
         sigma_minus = (u + 1j * v) / np.sqrt(2)
+        if any(gradients) and mot_helicities(gradients, axis, jj) < 0:
+            sigma_plus, sigma_minus = sigma_minus, sigma_plus
         for direction, polarization in ((1, sigma_plus), (-1, sigma_minus)):
             beams.append({
                 'kvec': direction * axis,
@@ -124,7 +133,7 @@ def return_lasers(delta, s):
                 'delta': delta,
                 's': s,
             })
-    return pylcp.laserBeams(beams, beam_type=pylcp.infinitePlaneWaveBeam)
+    return laser_collection(beams, beam_waist_mm, species, local_position=local_position)
 
 
 def angular_grid(angular_order=3):
@@ -194,22 +203,28 @@ def velocity_direction(theta_deg, phi_deg):
 
 
 @lru_cache(maxsize=1)
-def get_force_model(det, s, accelerate, species='23Na'):
+def get_force_model(det, s, accelerate, species=RB87, position=(0., 0., 0.),
+                    gradients=ZERO_GRADIENTS, beam_waist_mm=None):
     """Reuse the model within each worker; every point resets its state."""
-    args = (return_lasers(0., s), pylcp.constantMagneticField(np.zeros(3)),
-            return_hamiltonian(2, det, species))
+    args = (return_lasers(0., s, gradients=gradients, beam_waist_mm=beam_waist_mm,
+                          species=species, local_position=position),
+            magnetic_field(gradients, species, local_position=position),
+            return_hamiltonian(2, det, species, mot_enabled=any(gradients)))
     if accelerate and njit is not None:
-        return CompiledMolassesOBE(*args)
-    return pylcp.obe(*args, include_mag_forces=False, transform_into_re_im=True)
+        return CompiledMolassesOBE(*args, local_mot=any(gradients))
+    return pylcp.obe(*args, include_mag_forces=any(gradients), transform_into_re_im=True)
 
 
 class PeriodicForce:
     """Reuse the original six coherent beams, OBE operators and force law."""
 
-    def __init__(self, det, s, position, species='23Na'):
-        args = (return_lasers(0., s), pylcp.constantMagneticField(np.zeros(3)),
-                return_hamiltonian(2, det, species))
-        self.obe = CompiledMolassesOBE(*args)
+    def __init__(self, det, s, position, species=RB87, gradients=ZERO_GRADIENTS,
+                 beam_waist_mm=None):
+        self.obe = get_force_model(det, s, True, species, tuple(position), gradients, beam_waist_mm)
+        if njit is None:
+            # The periodic solver also uses the sparse operators without JIT.
+            self.obe = CompiledMolassesOBE(self.obe.laserBeams, self.obe.magField,
+                                           self.obe.hamiltonian, local_mot=any(gradients))
         self.position = position
         self.n = self.obe.hamiltonian.n
         size = self.n**2
@@ -329,8 +344,9 @@ class PeriodicForce:
 
 
 @lru_cache(maxsize=1)
-def get_periodic_model(det, s, position, species='23Na'):
-    return PeriodicForce(det, s, np.asarray(position, dtype=float), species)
+def get_periodic_model(det, s, position, species=RB87, gradients=ZERO_GRADIENTS,
+                       beam_waist_mm=None):
+    return PeriodicForce(det, s, np.asarray(position, dtype=float), species, gradients, beam_waist_mm)
 
 
 PERIODIC_DEFAULTS = dict(
@@ -730,11 +746,13 @@ def quasiperiodic_force(model, velocity, options):
 
 def calculate_force_point(task):
     """Return the accumulated force and diagnostics for one indexed point."""
-    di, vi, direction, speed, position, det, s, options, accelerate, species = task
+    di, vi, direction, speed, position, det, s, options, accelerate, species, *mot = task
+    gradients, *beam_options = mot or (ZERO_GRADIENTS,)
+    waist, = beam_options or (None,)
     path = periodic_path(direction, speed, options['periodic_max_speed'])
     if path is not None:
         start = monotonic()
-        model = get_periodic_model(det, s, tuple(position), species)
+        model = get_periodic_model(det, s, tuple(position), species, gradients, waist)
         force, status, period, cycles, density_change, change, quadrature_change = (
             model.moving_force(
                 path, speed, rtol=options['periodic_rtol'], atol=options['periodic_atol'],
@@ -756,7 +774,7 @@ def calculate_force_point(task):
         return di, vi, force, info
 
     if speed <= QUASIPERIODIC_MAX_SPEED and not np.isfinite(common_field_period(direction)):
-        model = get_periodic_model(det, s, tuple(position), species)
+        model = get_periodic_model(det, s, tuple(position), species, gradients, waist)
         phase_axis = independent_phase_axis(direction)
         if phase_axis is None:
             force, diagnostics = quasiperiodic_force(model, direction*speed, options)
@@ -765,7 +783,7 @@ def calculate_force_point(task):
                                                       phase_axis, options)
         return di, vi, force, diagnostics
 
-    obe = get_force_model(det, s, accelerate, species)
+    obe = get_force_model(det, s, accelerate, species, tuple(position), gradients, waist)
     cumulative_options = {key: value for key, value in options.items()
                           if key not in PERIODIC_DEFAULTS and key != 'low_speed_integrator'}
     force, diagnostics = cumulative_force(obe, position, direction*speed, **cumulative_options)
@@ -777,13 +795,16 @@ def calculate_profiles(speeds=None, angular_order=3,
                        phi_degrees=(0, 45), position=(0., 0., 0.),
                        det=-2.73, s=1.25, workers=4, progress_bar=True,
                        reduce_symmetry=True, accelerate=True,
-                       resume_from=None, species='23Na', low_speed_integrator=None,
+                       resume_from=None, species=RB87, low_speed_integrator=None,
+                       mot_gradients_g_cm=ZERO_GRADIENTS, initial_radius_mm=0., seed=None,
+                       beam_waist_mm=None,
                        **solver_overrides):
     """Calculate F(v n), then average F dot n over the positive octant.
 
     Speeds are positive; negative longitudinal force means cooling. Each OBE
-    solution time-averages force at imposed constant velocity, as in the 1D
-    force-profile file. Starting position is fixed, not spatially averaged.
+    solution time-averages force at imposed constant velocity. A MOT scan holds the Zeeman field at its value at the
+    selected starting position while averaging over optical phases. A Gaussian
+    scan uses the field envelope and its gradient evaluated at that position.
     Axis-cycle equivalents share a calculation. Verified closed trajectories
     up to periodic_max_speed use periodic averaging. Low-speed aperiodic
     trajectories use phase averaging when two independent phases are recognized,
@@ -808,13 +829,19 @@ def calculate_profiles(speeds=None, angular_order=3,
                                  np.arange(0.03, 0.1, 0.01),
                                  np.arange(0.1, 5.1, 0.1))))
     speeds = np.asarray(speeds, dtype=float)
-    position = np.asarray(position, dtype=float)
+    gradients = validate_gradients(mot_gradients_g_cm)
+    normalized_beam_waist(beam_waist_mm, species)
+    position = force_profile_position(position, initial_radius_mm, species, seed)
+    if resume_from is not None and initial_radius_mm and seed is None:
+        with np.load(resume_from, allow_pickle=False) as previous:
+            if previous.get('initial_radius_mm', 0.) == initial_radius_mm:
+                position = previous['position']
+    if any(gradients):
+        reduce_symmetry = False
     if (speeds.ndim != 1 or speeds.size == 0 or
             not np.all(np.isfinite(speeds)) or np.any(speeds <= 0) or
             np.any(np.diff(speeds) <= 0)):
         raise ValueError('speeds must be finite, positive, and strictly increasing.')
-    if position.shape != (3,) or not np.all(np.isfinite(position)):
-        raise ValueError('position must be a finite three-component vector.')
     if workers < 1:
         raise ValueError('workers must be positive.')
     if low_speed_integrator not in (None, 'Radau', 'BDF'):
@@ -861,6 +888,8 @@ def calculate_profiles(speeds=None, angular_order=3,
     tasks = [(di, vi, direction, speed, position, det, s, options, accelerate, species)
              for di, direction in enumerate(unique)
              for vi, speed in enumerate(speeds)]
+    if any(gradients) or beam_waist_mm is not None:
+        tasks = [(*task, gradients, beam_waist_mm) for task in tasks]
     if progress_bar:
         n_average_independent = len(np.unique(indices[:len(directions)]))
         print(f'{len(directions)} averaging directions + {len(selected)} angle curves '
@@ -900,8 +929,13 @@ def calculate_profiles(speeds=None, angular_order=3,
                         independent_directions=unique, representative_indices=indices,
                         representative_rotations=transforms)
         with np.load(resume_from, allow_pickle=False) as previous:
-            if str(previous.get('species', '23Na')) != species:
+            if str(previous.get('species', '')) != species:
                 raise ValueError('Cannot reuse results for a different species.')
+            if (not np.array_equal(previous.get('mot_gradients_g_cm', ZERO_GRADIENTS), gradients)
+                    or previous.get('initial_radius_mm', 0.) != initial_radius_mm):
+                raise ValueError('Cannot reuse results after changing MOT gradients or initial radius.')
+            if previous.get('beam_waist_mm', 0.) != (beam_waist_mm or 0.):
+                raise ValueError('Cannot reuse results after changing the Gaussian beam waist.')
             for key, value in expected.items():
                 if (key not in previous or previous[key].shape != np.shape(value)
                         or not np.allclose(previous[key], value, rtol=0, atol=1e-12)):
@@ -1010,7 +1044,7 @@ def calculate_profiles(speeds=None, angular_order=3,
         print(f'{np.count_nonzero(failures)}/{failures.size} independent direction/speed '
               f'points did not converge ({detail}). Saved accumulated averages and '
               'diagnostics; these points are marked in the plots.')
-    static_model = get_periodic_model(det, s, tuple(position), species)
+    static_model = get_periodic_model(det, s, tuple(position), species, gradients, beam_waist_mm)
     static_force = static_model.force(position, 0., static_model.stationary)
     return dict(
         speeds=speeds, directions=directions, weights=weights,
@@ -1025,7 +1059,8 @@ def calculate_profiles(speeds=None, angular_order=3,
         force_change=change, force_parallel_change=parallel_change[:n_average],
         force_parallel_mean_change=weights @ parallel_change[:n_average],
         **{'independent_'+key: value for key, value in diagnostics.items()},
-        position=position, static_force=static_force,
+        position=position, static_force=static_force, mot_gradients_g_cm=gradients,
+        initial_radius_mm=initial_radius_mm, beam_waist_mm=beam_waist_mm or 0.,
         stationary_residual=static_model.stationary_residual,
         det=det, s=s, angular_order=angular_order, species=species,
         average_domain='positive_octant',
@@ -1094,42 +1129,3 @@ def plot_results(data):
         ax.legend(fontsize=8)
     fig_angles.tight_layout()
     return fig, fig_angles
-
-
-if __name__ == '__main__':
-    import argparse
-
-    parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument('--retry-failed', action='store_true',
-                        help='Reuse compatible converged points from the output file.')
-    parser.add_argument('--max-average-time', type=float, default=2e5,
-                        help='Maximum time-averaging duration, in 1/Gamma.')
-    parser.add_argument('--max-wall-time', type=float, default=60.,
-                        help='Seconds per point, checked between cycles or chunks.')
-    parser.add_argument('--periodic-max-speed', type=float,
-                        default=PERIODIC_DEFAULTS['periodic_max_speed'],
-                        help='Maximum speed for periodic BDF, in Gamma/k. Use 0 to disable.')
-    parser.add_argument('--periodic-max-cycles', type=int,
-                        default=PERIODIC_DEFAULTS['periodic_max_cycles'],
-                        help='Maximum number of cycles per periodic BDF point.')
-    parser.add_argument('--output-dir', type=Path,
-                        default=Path(__file__).resolve().parent / 'force-profile-3d-results')
-    args = parser.parse_args()
-    output = args.output_dir
-    # s is the saturation parameter PER BEAM. Increase angular resolution to
-    # check the octant average; 12 points share 4 cyclic representatives.
-    # Averaging controls: burn_in (1/Gamma), force_atol (hbar*k*Gamma),
-    # force_rtol (fraction), max_wall_time (seconds per independent point).
-    data = calculate_profiles(
-        angular_order=3, det=-2.73, s=1.25, workers=4,
-        max_average_time=args.max_average_time, max_wall_time=args.max_wall_time,
-        periodic_max_speed=args.periodic_max_speed,
-        periodic_max_cycles=args.periodic_max_cycles,
-        resume_from=output / 'force-profile-3d.npz' if args.retry_failed else None)
-    output.mkdir(exist_ok=True)
-    np.savez_compressed(output / 'force-profile-3d.npz', **data)
-    fig, fig_angles = plot_results(data)
-    fig.savefig(output / 'force-profile-3d-average.svg')
-    fig_angles.savefig(output / 'force-profile-3d-angles.svg')
-    print(f'Saved force data and SVG figures to {output}')
-    plt.show()

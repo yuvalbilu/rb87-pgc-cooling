@@ -1,4 +1,4 @@
-"""Compiled trajectory worker for zero-field 3D optical molasses."""
+"""Compiled trajectory worker for 3D optical molasses and linear MOT fields."""
 
 import importlib.util
 from functools import lru_cache
@@ -7,8 +7,11 @@ from types import SimpleNamespace
 
 import numpy as np
 from numba import njit
-import pylcp
 from scipy.integrate import RK45
+from scipy.sparse import vstack
+import molasses_ensemble as _ensemble
+from molasses_force_profile import CompiledMolassesOBE, _density_rhs
+from molasses_mot import ZERO_GRADIENTS, magnetic_field, normalized_beam_waist
 
 
 def _load_project_module(name, filename):
@@ -19,22 +22,39 @@ def _load_project_module(name, filename):
     return module
 
 
-_force_profile = _load_project_module('molasses_force_profile', 'na-force-profile-3d.py')
-_ensemble = _load_project_module('molasses_ensemble', 'na-simulating-many-3d.py')
-_density_rhs = _force_profile._density_rhs
-
-
 @njit
 def _motion_derivative(t, y, wavevectors, amplitudes, gradients, dipoles, gamma, mass,
-                       data, indices, indptr, profile_times, profile_saturations):
+                       data, indices, indptr, magnetic_slopes, magnetic_data, magnetic_indices,
+                       magnetic_indptr, magnetic_moments, inverse_waist_squared, profile_times,
+                       profile_saturations):
     """Evaluate the density, velocity, and position derivatives."""
     r, rho = y[-3:], y[:-6]
     dy = np.empty_like(y)
     field_scale = 1.
     if profile_times.size:
         field_scale = np.sqrt(np.interp(t, profile_times, profile_saturations))
-        amplitudes = field_scale * amplitudes
-    dy[:-6] = _density_rhs(r, rho, wavevectors, amplitudes, data, indices, indptr)
+    beam_amplitudes = amplitudes
+    transverse = np.empty((0, 3))
+    if inverse_waist_squared:
+        transverse = np.empty_like(wavevectors)
+        beam_amplitudes = np.empty_like(amplitudes)
+        for beam in range(len(wavevectors)):
+            axis = wavevectors[beam]
+            offset = r - axis * np.dot(axis, r) / np.dot(axis, axis)
+            transverse[beam] = offset
+            envelope = np.exp(-np.dot(offset, offset) * inverse_waist_squared)
+            beam_amplitudes[beam] = amplitudes[beam] * envelope
+    density_amplitudes = field_scale * beam_amplitudes if profile_times.size else beam_amplitudes
+    dy[:-6] = _density_rhs(r, rho, wavevectors, density_amplitudes, data, indices, indptr)
+    for axis in range(magnetic_slopes.size):
+        field = magnetic_slopes[axis] * r[axis]
+        if abs(field) > 1e-10:
+            for index in range(len(rho)):
+                row = axis * len(rho) + index
+                value = 0.
+                for entry in range(magnetic_indptr[row], magnetic_indptr[row + 1]):
+                    value += magnetic_data[entry] * rho[magnetic_indices[entry]]
+                dy[index] -= field * value
     gradient = np.zeros((3, 3), dtype=np.complex128)
     for beam in range(len(wavevectors)):
         phase = 0.
@@ -43,7 +63,11 @@ def _motion_derivative(t, y, wavevectors, amplitudes, gradients, dipoles, gamma,
         factor = np.exp(1j * phase)
         for j in range(3):
             for q in range(3):
-                gradient[j, q] += gradients[beam, j, q] * factor
+                if inverse_waist_squared:
+                    slope = -1j * wavevectors[beam, j] - 2 * transverse[beam, j] * inverse_waist_squared
+                    gradient[j, q] += slope * beam_amplitudes[beam, q] * factor
+                else:
+                    gradient[j, q] += gradients[beam, j, q] * factor
     moments = np.zeros(3, dtype=np.complex128)
     for q in range(3):
         for j in range(len(rho)):
@@ -57,6 +81,11 @@ def _motion_derivative(t, y, wavevectors, amplitudes, gradients, dipoles, gamma,
             force += (sign * gamma * moments[q] * gradient[j, 2-q]).real / 2.
         dy[-6+j] = field_scale * force / mass
         dy[-3+j] = y[-6+j]
+    for axis in range(magnetic_slopes.size):
+        moment = 0.
+        for index in range(len(rho)):
+            moment += magnetic_moments[axis, index] * rho[index]
+        dy[-6 + axis] += magnetic_slopes[axis] * moment / mass
     return dy
 
 
@@ -161,36 +190,51 @@ def _integrate_motion(times, y, f, h_abs, a, b, c, e, p, rates, states, velocity
 
 
 @lru_cache(maxsize=1)
-def _get_model(det, s, species, angle):
-    return _force_profile.CompiledMolassesOBE(
-        _ensemble.return_lasers(0., s, y_beam_angle_deg=angle),
-        pylcp.constantMagneticField(np.zeros(3)), _ensemble.return_hamiltonian(2, det, species))
+def _get_model(det, s, species, angle, gradients):
+    return CompiledMolassesOBE(
+        _ensemble.return_lasers(0., s, y_beam_angle_deg=angle, mot_gradients_g_cm=gradients),
+        magnetic_field(gradients, species),
+        _ensemble.return_hamiltonian(2, det, species, mot_enabled=any(gradients)))
 
 
-def _motion_parameters(model):
+def _motion_parameters(model, mot_enabled):
     key, = model.laserBeams.keys()
     gradients = np.array([beam.electric_field_gradient(np.zeros(3), 0.)
                           for beam in model.laserBeams[key].beam_vector])
     dipoles = np.ascontiguousarray(model.hamiltonian.d_q_bare[key].reshape(3, -1) @ model.U)
     gamma = model.hamiltonian.blocks[model.hamiltonian.laser_keys[key]].parameters['gamma']
     operators = model._operators
+    if mot_enabled:
+        magnetic = vstack(model.ev_mat['B'], format='csr')
+        slopes = model.magField.slopes
+        moments = np.ascontiguousarray((model.hamiltonian.mu.reshape(3, -1) @ model.U).real)
+        magnetic_parameters = (slopes, magnetic.data, magnetic.indices, magnetic.indptr, moments)
+    else:
+        magnetic_parameters = (np.empty(0), np.empty(0), np.empty(0, dtype=np.int32),
+                               np.empty(0, dtype=np.int32), np.empty((0, 0)))
     return (model._wavevectors, model._amplitudes, gradients, dipoles, gamma,
-            model.hamiltonian.mass, operators.data, operators.indices, operators.indptr)
+            model.hamiltonian.mass, operators.data, operators.indices, operators.indptr,
+            *magnetic_parameters)
 
 
 def solve_trajectory(task, *, saturation_profile=None):
     """Integrate one atom with the same task and result format as pyLCP."""
-    seed, tmax, count, det, s, species, initial_velocity, angle = task
+    seed, tmax, count, det, s, species, initial_velocity, angle, *setup = task
+    initial_position, gradients, *beam_options = setup or (np.zeros(3), ZERO_GRADIENTS)
+    waist_mm, = beam_options or (None,)
+    waist = normalized_beam_waist(waist_mm, species)
     if saturation_profile is None:
         profile_times = profile_saturations = np.empty(0)
     else:
         # In the profile case the reference fields correspond to s = 1.
         profile_times, profile_saturations = saturation_profile
         s = 1.
-    model = _get_model(det, s, species, angle)
+    model = _get_model(det, s, species, angle, gradients)
     model.set_initial_rho_equally()
-    rhs = (*_motion_parameters(model), profile_times, profile_saturations)
-    y = np.concatenate((model.rho0, initial_velocity, np.zeros(3)))
+    inverse_waist_squared = 0. if waist is None else (1 / waist)**2
+    rhs = (*_motion_parameters(model, any(gradients)), inverse_waist_squared,
+           profile_times, profile_saturations)
+    y = np.concatenate((model.rho0, initial_velocity, initial_position))
     initial = RK45(lambda t, v: _motion_derivative(t, v, *rhs), 0., y, tmax)
     key, = model.decay_rates
     times = np.linspace(0, tmax, count)

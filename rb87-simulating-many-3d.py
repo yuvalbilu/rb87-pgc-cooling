@@ -1,7 +1,6 @@
 """3D optical molasses simulation for independent rubidium-87 atoms."""
 
 import argparse
-import importlib.util
 import json
 import os
 import shlex
@@ -11,17 +10,13 @@ from pathlib import Path
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 import matplotlib.pyplot as plt
+import molasses_ensemble as BASE
+from molasses_mot import add_mot_arguments, mot_options
 
 from molasses_units import (
     RB87, RB87_DEFAULT_DETUNING_NM, RB87_DEFAULT_INTENSITY_W_M2,
     add_rb87_laser_arguments, rb87_laser_settings,
 )
-
-
-ROOT = Path(__file__).resolve().parent
-SPEC = importlib.util.spec_from_file_location('molasses_many_3d', ROOT / 'na-simulating-many-3d.py')
-BASE = importlib.util.module_from_spec(SPEC)
-SPEC.loader.exec_module(BASE)
 
 
 def simulate_many(*, detuning_nm=RB87_DEFAULT_DETUNING_NM,
@@ -36,6 +31,7 @@ def plot_results(sols, **options):
 
 
 def parse_ensemble_args(parser, script_file):
+    add_mot_arguments(parser)
     parser.add_argument('--y-beam-angle', type=int, choices=(90, 60), default=90,
                         help='Angle in degrees from +x to the nominal y beam in the xy plane. '
                              'Default: %(default)s.')
@@ -45,6 +41,10 @@ def parse_ensemble_args(parser, script_file):
     if args.output_dir is None:
         script = Path(script_file).resolve()
         suffix = '-60deg' if args.y_beam_angle == 60 else ''
+        if any(args.mot_gradients_g_cm) or args.initial_radius_mm:
+            suffix += '-mot'
+        if args.beam_waist_mm is not None:
+            suffix += '-gaussian'
         args.output_dir = script.with_name(f'{script.stem}{suffix}-results')
     return args
 
@@ -74,11 +74,11 @@ def main():
     sols = simulate_many(
         Natoms=args.atoms, tmax=args.tmax, samples=args.samples, workers=args.workers,
         seed=args.seed, detuning_nm=args.detuning_nm, intensity_w_m2=args.intensity_w_m2,
-        y_beam_angle_deg=args.y_beam_angle)
+        y_beam_angle_deg=args.y_beam_angle, **mot_options(args))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     plot_results(sols, output_dir=args.output_dir)
     save_run_parameters(args)
-    print(f'Saved rubidium-87 ensemble SVG figures to {args.output_dir}')
+    print(f'Saved rubidium-87 ensemble figures to {args.output_dir}')
     if not args.no_show:
         plt.show()
 

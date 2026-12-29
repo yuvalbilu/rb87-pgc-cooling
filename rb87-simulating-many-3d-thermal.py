@@ -11,6 +11,7 @@ import matplotlib.pyplot as plt
 import numpy as np
 from matplotlib.ticker import FuncFormatter, LogLocator
 from scipy.constants import k
+from molasses_mot import mot_options, save_figure
 
 from molasses_units import RB87, add_rb87_laser_arguments, d2_parameters
 
@@ -77,7 +78,7 @@ def plot_results(sols, *, output_dir=None):
             print(f'{label} v_{axis} — {exclusion}')
 
     if output_dir is not None:
-        fig.savefig(output_dir / 'velocity-histograms.svg')
+        save_figure(fig, output_dir / 'velocity-histograms.svg')
     RB87_MANY.BASE.plot_trajectories(sols, output_dir=output_dir)
     if len(sols) > 1:
         plot_temperature_vs_time(times, velocities, mass, gamma, output_dir=output_dir)
@@ -137,7 +138,7 @@ def plot_temperature_vs_time(times, velocities, mass, gamma, *, output_dir=None)
     ax.set_axisbelow(True)
     ax.spines[['right', 'top']].set_visible(False)
     if output_dir is not None:
-        fig.savefig(output_dir / 'temperature-vs-time.svg')
+        save_figure(fig, output_dir / 'temperature-vs-time.svg')
     return fig
 
 
@@ -159,11 +160,11 @@ def main():
         temperature_mK=args.temperature_mk, Natoms=args.atoms, tmax=args.tmax,
         samples=args.samples, workers=args.workers, seed=args.seed,
         detuning_nm=args.detuning_nm, intensity_w_m2=args.intensity_w_m2,
-        y_beam_angle_deg=args.y_beam_angle)
+        y_beam_angle_deg=args.y_beam_angle, **mot_options(args))
     args.output_dir.mkdir(parents=True, exist_ok=True)
     plot_results(sols, output_dir=args.output_dir)
     RB87_MANY.save_run_parameters(args)
-    print(f'Saved rubidium-87 ensemble SVG figures to {args.output_dir}')
+    print(f'Saved rubidium-87 ensemble figures to {args.output_dir}')
     if not args.no_show:
         plt.show()
 

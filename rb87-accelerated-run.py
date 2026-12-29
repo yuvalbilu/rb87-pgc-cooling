@@ -9,7 +9,8 @@ import sys
 os.environ.setdefault('OPENBLAS_NUM_THREADS', '1')
 
 ROOT = Path(__file__).resolve().parent
-SCRIPTS = ('rb87-simulating-many-3d-thermal.py', 'rb87-temperature-sweep-3d.py')
+SCRIPTS = ('rb87-simulating-many-3d-thermal.py', 'rb87-temperature-sweep-3d.py',
+           'rb87-cold-temperature-sweep-3d.py')
 
 
 def main():
@@ -29,12 +30,15 @@ def main():
     def simulate_accelerated(*options, **settings):
         import numpy as np
         from rb87_accelerated_solver import solve_trajectory
+        from molasses_mot import ZERO_GRADIENTS, validate_gradients
 
         print('Compiling the accelerated trajectory solver.', flush=True)
+        gradients = validate_gradients(settings.get('mot_gradients_g_cm', ZERO_GRADIENTS))
         # Warm the compiled kernels before forking the first ensemble's workers.
         solve_trajectory((
             np.random.SeedSequence(0), 1., 2, settings['det'], settings['s'],
             settings['species'], np.zeros(3), settings.get('y_beam_angle_deg', 90),
+            np.zeros(3), gradients, settings.get('beam_waist_mm'),
         ))
         ensemble.generate_random_solution = solve_trajectory
         ensemble.simulate_many = simulate_many

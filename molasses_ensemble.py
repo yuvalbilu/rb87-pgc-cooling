@@ -1,7 +1,6 @@
-"""Parallel 3D cooling of an ensemble of independent sodium atoms.
+"""Parallel 3D cooling of an ensemble of independent atoms.
 
-Uses six beams with explicit sigma+/sigma- pairs, as in the 3D one-atom file.
-Like the original many-particle simulation, atoms do not interact with each other.
+Uses six beams with explicit sigma+/sigma- pairs and independent atoms.
 """
 
 import os
@@ -17,12 +16,16 @@ import lmfit
 import pathos
 from pylcp.common import progressBar
 from types import SimpleNamespace
-from molasses_units import d2_parameters, normalized_mass
+from molasses_units import RB87, d2_parameters, normalized_mass
+from molasses_mot import (ZERO_GRADIENTS, lande_factors, laser_collection,
+                          magnetic_field, mot_helicities, normalized_beam_waist,
+                          save_figure, sphere_positions, validate_gradients)
 
 
-def return_hamiltonian(Fl, Delta, species='23Na'):
-    Hg, Bgq = pylcp.hamiltonians.singleF(F=Fl, gF=0, muB=1)
-    He, Beq = pylcp.hamiltonians.singleF(F=Fl + 1, gF=1 / (Fl + 1), muB=1)
+def return_hamiltonian(Fl, Delta, species=RB87, *, mot_enabled=False):
+    ground_g, excited_g = lande_factors(Fl, species, mot_enabled)
+    Hg, Bgq = pylcp.hamiltonians.singleF(F=Fl, gF=ground_g, muB=1)
+    He, Beq = pylcp.hamiltonians.singleF(F=Fl + 1, gF=excited_g, muB=1)
     dijq = pylcp.hamiltonians.dqij_two_bare_hyperfine(Fl, Fl + 1)
     return pylcp.hamiltonian(
         Hg, -Delta * np.eye(He.shape[0]) + He, Bgq, Beq, dijq,
@@ -30,7 +33,8 @@ def return_hamiltonian(Fl, Delta, species='23Na'):
     )
 
 
-def return_lasers(delta, s, *, y_beam_angle_deg=90.):
+def return_lasers(delta, s, *, y_beam_angle_deg=90., mot_gradients_g_cm=ZERO_GRADIENTS,
+                  beam_waist_mm=None, species=RB87):
     """Make three sigma+/sigma- pairs with s per beam.
 
     The nominal y pair makes y_beam_angle_deg with +x in the xy plane.
@@ -49,6 +53,8 @@ def return_lasers(delta, s, *, y_beam_angle_deg=90.):
             v = np.cross(axis, u)
         sigma_plus = (-u + 1j * v) / np.sqrt(2)
         sigma_minus = (u + 1j * v) / np.sqrt(2)
+        if any(mot_gradients_g_cm) and mot_helicities(mot_gradients_g_cm, axis, jj) < 0:
+            sigma_plus, sigma_minus = sigma_minus, sigma_plus
         for direction, polarization in ((1, sigma_plus), (-1, sigma_minus)):
             beams.append({
                 'kvec': direction * axis,
@@ -57,19 +63,22 @@ def return_lasers(delta, s, *, y_beam_angle_deg=90.):
                 'delta': delta,
                 's': s,
             })
-    return pylcp.laserBeams(beams, beam_type=pylcp.infinitePlaneWaveBeam)
+    return laser_collection(beams, beam_waist_mm, species)
 
 
 def generate_random_solution(task):
     """Run one independent atom with its own recoil random generator."""
-    seed, tmax, samples, det, s, species, initial_velocity, y_beam_angle_deg = task
+    seed, tmax, samples, det, s, species, initial_velocity, y_beam_angle_deg, *setup = task
+    initial_position, gradients, *beam_options = setup or (np.zeros(3), ZERO_GRADIENTS)
+    waist, = beam_options or (None,)
     obe = pylcp.obe(
-        return_lasers(0., s, y_beam_angle_deg=y_beam_angle_deg),
-        pylcp.constantMagneticField(np.zeros(3)),
-        return_hamiltonian(2, det, species),
-        include_mag_forces=False,
+        return_lasers(0., s, y_beam_angle_deg=y_beam_angle_deg, mot_gradients_g_cm=gradients,
+                      beam_waist_mm=waist, species=species),
+        magnetic_field(gradients, species),
+        return_hamiltonian(2, det, species, mot_enabled=any(gradients)),
+        include_mag_forces=any(gradients),
     )
-    obe.set_initial_position(np.zeros(3))
+    obe.set_initial_position(initial_position)
     obe.set_initial_velocity(initial_velocity)
     obe.set_initial_rho_equally()
     obe.evolve_motion(
@@ -88,8 +97,9 @@ def generate_random_solution(task):
 
 
 def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
-                  workers=4, seed=None, progress_bar=True, *, species='23Na',
-                  initial_temperature_K=0., y_beam_angle_deg=90., trajectory_solver=None):
+                  workers=4, seed=None, progress_bar=True, *, species=RB87,
+                  initial_temperature_K=0., y_beam_angle_deg=90., trajectory_solver=None,
+                  mot_gradients_g_cm=ZERO_GRADIENTS, initial_radius_mm=0., beam_waist_mm=None):
     """Simulate independent atoms with thermal velocities and recoil."""
     if Natoms < 1 or workers < 1:
         raise ValueError('Natoms and workers must be positive integers.')
@@ -97,7 +107,12 @@ def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
         raise ValueError('tmax must be positive and samples must be at least 2.')
     if not np.isfinite(initial_temperature_K) or initial_temperature_K < 0:
         raise ValueError('Initial temperature must be finite and nonnegative.')
-    seeds = np.random.SeedSequence(seed).spawn(Natoms)
+    gradients = validate_gradients(mot_gradients_g_cm)
+    normalized_beam_waist(beam_waist_mm, species)
+    seed_sequence = np.random.SeedSequence(seed)
+    seeds = seed_sequence.spawn(Natoms)
+    positions = sphere_positions(initial_radius_mm, species,
+                                 np.random.default_rng(seed_sequence.spawn(1)[0]), Natoms)
     velocities = np.zeros((Natoms, 3))
     if initial_temperature_K > 0:
         mass, wave_number, gamma = d2_parameters(species)
@@ -107,6 +122,10 @@ def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
             velocities[index] = thermal_rng.normal(scale=sigma, size=3)
     tasks = [(atom_seed, tmax, samples, det, s, species, velocity, y_beam_angle_deg)
              for atom_seed, velocity in zip(seeds, velocities)]
+    if any(gradients) or initial_radius_mm or beam_waist_mm is not None:
+        tasks = [(*task, position, gradients) for task, position in zip(tasks, positions)]
+    if beam_waist_mm is not None:
+        tasks = [(*task, beam_waist_mm) for task in tasks]
     sols = []
     progress = progressBar() if progress_bar else None
     if trajectory_solver is None:
@@ -134,7 +153,7 @@ def simulate_many(Natoms=96, tmax=1e4, samples=5001, det=-2.73, s=1.25,
 
 
 def plot_results(sols, burn_in=0.2, sample_stride=250, *,
-                 species='23Na', output_dir=None):
+                 species=RB87, output_dir=None):
     """Pool velocity time samples across atoms after discarding the burn-in."""
     if not 0 <= burn_in < 1 or sample_stride < 1:
         raise ValueError('Use 0 <= burn_in < 1 and sample_stride >= 1.')
@@ -177,7 +196,7 @@ def plot_results(sols, burn_in=0.2, sample_stride=250, *,
         print(f"Mean temperature: {np.mean(list(temperatures.values())):.1f} uK")
     fig.tight_layout()
     if output_dir is not None:
-        fig.savefig(output_dir / 'velocity-histograms.svg')
+        save_figure(fig, output_dir / 'velocity-histograms.svg')
     plot_trajectories(sols, output_dir=output_dir)
     return temperatures
 
@@ -194,18 +213,4 @@ def plot_trajectories(sols, *, output_dir=None):
     ax_3d.legend()
     fig_3d.tight_layout()
     if output_dir is not None:
-        fig_3d.savefig(output_dir / 'trajectories.svg')
-
-
-if __name__ == '__main__':
-    # Match the original many-particle run length, atom count, and sampling.
-    Natoms = 96
-    tmax = 1e4
-    samples = 5001
-    det = -2.73
-    s = 1.25  # Saturation parameter per beam (six beams total).
-    workers = 4
-    sols = simulate_many(Natoms=Natoms, tmax=tmax, samples=samples,
-                         det=det, s=s, workers=workers)
-    plot_results(sols)
-    plt.show()
+        save_figure(fig_3d, output_dir / 'trajectories.svg')

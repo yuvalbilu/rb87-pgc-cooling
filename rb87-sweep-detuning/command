@@ -1,1 +1,0 @@
-.venv/bin/python rb87-temperature-sweep-3d.py --hot-samples 401 --atoms 40 --tmax 3e4 --workers 8 --output-dir rb87-sweep-detuning --detuning-nm 2.8e-5 5.6e-5 8.5e-5 11.3e-5 14e-6 --intensity-w-m2 50
